@@ -59,6 +59,13 @@ def qrng_int(low: int, high: int, backend=DEFAULT_SIM, max_width: int = 8) -> in
             return low + val
 
 
+def hex_token(num_bytes: int = 16, backend=DEFAULT_SIM) -> str:
+    if num_bytes < 1:
+        raise ValueError(f"num_bytes must be >= 1, got {num_bytes}")
+    bits = qrng_bits(num_bytes * 8, backend=backend)
+    return f"{int(''.join(map(str, bits)), 2):0{num_bytes * 2}x}"
+
+
 def monobit_p_value(bits: np.ndarray) -> float:
     n = len(bits)
     if n == 0:
@@ -106,6 +113,40 @@ def von_neumann(bits: np.ndarray) -> np.ndarray:
     return pairs[pairs[:, 0] != pairs[:, 1], 0]
 
 
+def audit(label: str, bits: np.ndarray) -> dict:
+    n_bits = len(bits)
+    p_freq = monobit_p_value(bits)
+    p_runs = runs_p_value(bits)
+
+    nbytes = n_bits // 8
+    byte_vals = bits[: nbytes * 8].reshape(-1, 8) @ (1 << np.arange(7, -1, -1))
+    obs = np.bincount(byte_vals, minlength=256)
+    _, p_chi = stats.chisquare(obs)
+
+    h_bit = shannon_entropy(np.bincount(bits, minlength=2))
+    h_byte = shannon_entropy(obs)
+    ac = lag1_autocorrelation(bits)
+    ones_frac = float(bits.mean())
+    verdict = "PASS" if min(p_freq, p_runs, p_chi) >= 0.05 else "FAIL"
+
+    print(
+        f"{label:20s} | n={n_bits:6d} | 1s={ones_frac:.4f} | "
+        f"H={h_bit:.6f} | freq_p={p_freq:.4f} | runs_p={p_runs:.4f} | "
+        f"chi2_p={p_chi:.4f} | ac={ac:+.4f} | {verdict}"
+    )
+    return {
+        "obs": obs,
+        "nbytes": nbytes,
+        "h_bit": h_bit,
+        "h_byte": h_byte,
+        "p_freq": p_freq,
+        "p_runs": p_runs,
+        "p_chi": p_chi,
+        "ac": ac,
+        "ones_frac": ones_frac,
+    }
+
+
 def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     sim = DEFAULT_SIM
@@ -135,34 +176,20 @@ def main() -> None:
     alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
     password = "".join(alphabet[qrng_int(0, len(alphabet) - 1, backend=sim)] for _ in range(16))
     print("16-char quantum password:", password)
+    print("128-bit quantum hex token:", hex_token(16, backend=sim))
 
     n_bits = 100_000
     bits = np.array(qrng_bits(n_bits, backend=sim), dtype=int)
     print(f"\nGenerated {n_bits} bits. ones = {bits.sum()}  zeros = {n_bits - bits.sum()}")
 
-    p_freq = monobit_p_value(bits)
-    p_runs = runs_p_value(bits)
-
-    nbytes = n_bits // 8
-    byte_vals = bits[: nbytes * 8].reshape(-1, 8) @ (1 << np.arange(7, -1, -1))
-    obs = np.bincount(byte_vals, minlength=256)
-    _, p_chi = stats.chisquare(obs)
-
-    h_bit = shannon_entropy(np.bincount(bits, minlength=2))
-    h_byte = shannon_entropy(obs)
-    ac = lag1_autocorrelation(bits)
-
-    results = [
-        ("Frequency (monobit)", p_freq),
-        ("Runs", p_runs),
-        ("Chi-square (bytes)", p_chi),
-    ]
-    print("\n--- Statistical tests (pass if p >= 0.01) ---")
-    for name, p in results:
-        print(f"{name:22s} p = {p:.4f}  {'PASS' if p >= 0.01 else 'FAIL'}")
-    print(f"Shannon entropy/bit  = {h_bit:.6f} (ideal 1)")
-    print(f"Shannon entropy/byte = {h_byte:.4f} (ideal 8)")
-    print(f"Lag-1 autocorrelation = {ac:+.5f} (ideal 0)")
+    print("\n--- Statistical Audit (pass if p >= 0.05) ---")
+    ideal_stats = audit("Ideal QRNG", bits)
+    obs = ideal_stats["obs"]
+    nbytes = ideal_stats["nbytes"]
+    print(
+        f"Ideal QRNG details: Shannon entropy/bit = {ideal_stats['h_bit']:.6f}, "
+        f"entropy/byte = {ideal_stats['h_byte']:.4f}, lag-1 ac = {ideal_stats['ac']:+.5f}"
+    )
 
     fig, ax = plt.subplots(1, 2, figsize=(12, 4))
     ax[0].bar(range(256), obs, color="#4c6ef5", width=1.0)
@@ -191,26 +218,20 @@ def main() -> None:
     noisy = AerSimulator(noise_model=noise)
 
     nb = np.array(qrng_bits(n_bits, backend=noisy), dtype=int)
-    p2 = monobit_p_value(nb)
-    print(
-        f"\nNoisy-device model: ones fraction = {nb.mean():.4f}, monobit p = {p2:.3g} "
-        f"({'PASS' if p2 >= 0.01 else 'FAIL - bias detected'})"
-    )
+    audit("Noisy QPU", nb)
 
     vn = von_neumann(nb)
     if len(vn) > 0:
-        p3 = monobit_p_value(vn)
-        vn_mean = float(vn.mean())
-        print(
-            f"After von Neumann debiasing: {len(vn)} bits kept, "
-            f"ones fraction = {vn_mean:.4f}, monobit p = {p3:.4f}"
-        )
+        vn_stats = audit("Noisy + Von Neumann", vn)
+        vn_mean = vn_stats["ones_frac"]
     else:
         vn_mean = float("nan")
-        print("After von Neumann debiasing: 0 bits kept")
+        print("Noisy + Von Neumann  | 0 bits kept")
 
     rng = np.random.default_rng(42)
     pb = rng.integers(0, 2, n_bits)
+    audit("Classical PRNG", pb)
+
     print(
         f"\nClassical PRNG (NumPy PCG64, fixed seed): ones = {pb.sum()}  "
         "-> same seed always gives the same sequence (deterministic)"
